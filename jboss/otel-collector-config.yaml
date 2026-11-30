@@ -1,0 +1,77 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+  transform/wildfly_counters:
+    metric_statements:
+      - context: metric
+        statements:
+          - convert_gauge_to_sum("cumulative", true) where IsMatch(name, "^datasources[.](pool[.](wait[.]count|timed[.]out|blocking[.]failure[.]count|created[.]count|destroyed[.]count|xa[a-z]+[.]count)|jdbc[.]prepared[.]statement[.]cache[.](hit|miss|access|add|delete)[.]count)$")
+          - convert_gauge_to_sum("cumulative", true) where IsMatch(name, "^(jca[.]local[.](dowork|schedulework|startwork)[.](accepted|rejected)|jca[.]local[.]work[.](successful|failed)|jca[.]rejected[.]count|ee[.](completed[.]task|task)[.]count)$")
+  cumulativetodelta/wildfly_counters:
+    include:
+      match_type: regexp
+      metrics:
+        - "^datasources[.](pool[.](wait[.]count|timed[.]out|blocking[.]failure[.]count|created[.]count|destroyed[.]count|xa[a-z]+[.]count)|jdbc[.]prepared[.]statement[.]cache[.](hit|miss|access|add|delete)[.]count)$"
+        - "^(jca[.]local[.](dowork|schedulework|startwork)[.](accepted|rejected)|jca[.]local[.]work[.](successful|failed)|jca[.]rejected[.]count|ee[.](completed[.]task|task)[.]count)$"
+  transform/span_metrics:
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_key(datapoint.attributes, "collector.instance.id") where IsMatch(metric.name, "^traces[.]span[.]metrics[.]")
+  filter/background:
+    error_mode: ignore
+    traces:
+      span:
+        - kind == SPAN_KIND_CLIENT and IsRootSpan()
+  transform/http_client_names:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(span.name, Concat([span.name, span.attributes["server.address"]], " ")) where span.kind == SPAN_KIND_CLIENT and span.attributes["http.request.method"] != nil and span.attributes["server.address"] != nil
+  transform/units:
+    metric_statements:
+      - context: metric
+        statements:
+          - scale_metric(0.001, "s") where IsMatch(name, "^datasources[.]pool[.].*[.]time$")
+
+connectors:
+  span_metrics:
+    metrics_flush_interval: 15s
+    histogram:
+      unit: s
+      explicit:
+        buckets: [1ms, 2.5ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
+    dimensions:
+      - name: db.system
+      - name: db.system.name
+      - name: messaging.destination.name
+      - name: http.response.status_code
+
+exporters:
+  otlp_grpc/checkmk:
+    endpoint: <checkmk-host>:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [filter/background, transform/http_client_names, batch]
+      exporters: [span_metrics]
+    metrics:
+      receivers: [otlp, span_metrics]
+      processors: [transform/span_metrics, transform/wildfly_counters, cumulativetodelta/wildfly_counters, transform/units, batch]
+      exporters: [otlp_grpc/checkmk]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc/checkmk]
